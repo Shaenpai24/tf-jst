@@ -183,7 +183,48 @@ pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsRespons
             break;
         }
     }
-
+    // Secondary fallback: try the dedicated /product-reviews/ endpoint if /dp/ lazy-loaded reviews
+    if !is_captcha && extracted_reviews.is_empty() {
+        let reviews_url = format!(
+            "https://{}/product-reviews/{}/?sortBy=recent",
+            marketplace, asin
+        );
+        if let Ok(rev_resp) = client.get(&reviews_url).send().await {
+            let final_url = rev_resp.url().to_string();
+            if !final_url.contains("/ap/signin") {
+                if let Ok(rev_html) = rev_resp.text().await {
+                    let rev_doc = Html::parse_document(&rev_html);
+                    let r_titles: Vec<String> = rev_doc
+                        .select(&rev_title_sel)
+                        .map(|el| el.text().collect::<String>().trim().to_string())
+                        .filter(|s| !s.is_empty() && !s.contains("out of 5 stars"))
+                        .collect();
+                    for (idx, body_el) in rev_doc.select(&rev_body_sel).enumerate() {
+                        let body = body_el
+                            .text()
+                            .collect::<String>()
+                            .replace("Read more", "")
+                            .trim()
+                            .to_string();
+                        if body.len() < 12 {
+                            continue;
+                        }
+                        let combined = if let Some(t) = r_titles.get(idx) {
+                            format!("{}. {}", t, body)
+                        } else {
+                            body
+                        };
+                        if !extracted_reviews.contains(&combined) {
+                            extracted_reviews.push(combined);
+                        }
+                        if extracted_reviews.len() >= 15 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if is_captcha || extracted_reviews.is_empty() {
         let reason = if is_captcha {
             format!(
