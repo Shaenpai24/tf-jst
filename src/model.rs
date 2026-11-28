@@ -718,7 +718,7 @@ impl TFJSTModel {
         let latest_t = self.t_epochs.saturating_sub(1);
 
         let avg_bucket_mass = (self.n_lk.iter().sum::<f64>() / ((l_dim * k_dim) as f64)).max(40.0);
-        let lex_scale = (avg_bucket_mass * 0.35) / 14.0;
+        let lex_scale = (avg_bucket_mass * 0.45) / 14.0;
 
         let mut phi_lkw = vec![0.0_f64; l_dim * k_dim * v_dim];
         for l in 0..l_dim {
@@ -732,7 +732,11 @@ impl TFJSTModel {
                     } else {
                         0.0
                     };
-                    let val = self.n_lkw[g_offset + w] + mu_vec[w] + lex_boost;
+                    let mut val = self.n_lkw[g_offset + w] + mu_vec[w] + lex_boost;
+                    // Attenuate diffuse neutral likelihood so aspect nouns don't dilute polarized clauses
+                    if l == 1 {
+                        val *= 0.45;
+                    }
                     phi_lkw[g_offset + w] = val;
                     sum_w += val;
                 }
@@ -740,6 +744,28 @@ impl TFJSTModel {
                     phi_lkw[g_offset + w] /= sum_w.max(1e-12);
                 }
             }
+        }
+
+        // Precompute per-token polarity salience weight (2.5 for lexicon-anchored terms, 1.0 for neutral nouns)
+        let mut token_weights: Vec<Vec<f64>> = Vec::with_capacity(clauses.len());
+        for (_, tokens) in clauses {
+            let mut w_vec = Vec::with_capacity(tokens.len());
+            for ftok in tokens {
+                let mut is_polar = false;
+                if !self.seed_prior_lv.is_empty() {
+                    for &(w, mu) in ftok {
+                        if mu > 0.2
+                            && (self.seed_prior_lv[0 * v_dim + w] > 0.0
+                                || self.seed_prior_lv[2 * v_dim + w] > 0.0)
+                        {
+                            is_polar = true;
+                            break;
+                        }
+                    }
+                }
+                w_vec.push(if is_polar { 2.5 } else { 1.0 });
+            }
+            token_weights.push(w_vec);
         }
 
         let n_clauses = clauses.len();
@@ -769,7 +795,8 @@ impl TFJSTModel {
 
             let mut zs = Vec::with_capacity(tokens.len());
             let mut ls = Vec::with_capacity(tokens.len());
-            for ftok in tokens {
+            for (i, ftok) in tokens.iter().enumerate() {
+                let tw = token_weights[c_idx][i];
                 let mut tok_neg = 0.0_f64;
                 let mut tok_pos = 0.0_f64;
                 if !self.seed_prior_lv.is_empty() {
@@ -797,28 +824,30 @@ impl TFJSTModel {
                 };
                 zs.push(k);
                 ls.push(l);
-                n_new_lk[l * k_dim + k] += 1.0;
-                n_new_l[l] += 1.0;
-                n_clause_l[c_idx * l_dim + l] += 1.0;
+                n_new_lk[l * k_dim + k] += tw;
+                n_new_l[l] += tw;
+                n_clause_l[c_idx * l_dim + l] += tw;
             }
             z_assign.push(zs);
             l_assign.push(ls);
         }
 
-        // Low Neutral mass (0.04) prevents l=1 from diluting strongly positive or strongly negative clauses
-        let live_gamma = [0.35_f64, 0.04_f64, 0.35_f64];
+        let live_gamma = [0.35_f64, 0.02_f64, 0.35_f64];
         let alpha_sum: f64 = self.alpha.iter().sum();
         let mut probs = vec![0.0_f64; l_dim * k_dim];
 
         for _ in 0..n_sweeps {
             for (c_idx, (_, tokens)) in clauses.iter().enumerate() {
                 for (i, ftok) in tokens.iter().enumerate() {
+                    let tw = token_weights[c_idx][i];
                     let k_old = z_assign[c_idx][i];
                     let l_old = l_assign[c_idx][i];
 
-                    n_new_lk[l_old * k_dim + k_old] -= 1.0;
-                    n_new_l[l_old] -= 1.0;
-                    n_clause_l[c_idx * l_dim + l_old] -= 1.0;
+                    n_new_lk[l_old * k_dim + k_old] =
+                        (n_new_lk[l_old * k_dim + k_old] - tw).max(0.0);
+                    n_new_l[l_old] = (n_new_l[l_old] - tw).max(0.0);
+                    n_clause_l[c_idx * l_dim + l_old] =
+                        (n_clause_l[c_idx * l_dim + l_old] - tw).max(0.0);
 
                     let mut total_prob = 0.0;
                     for l in 0..l_dim {
@@ -853,9 +882,9 @@ impl TFJSTModel {
 
                     z_assign[c_idx][i] = k_new;
                     l_assign[c_idx][i] = l_new;
-                    n_new_lk[l_new * k_dim + k_new] += 1.0;
-                    n_new_l[l_new] += 1.0;
-                    n_clause_l[c_idx * l_dim + l_new] += 1.0;
+                    n_new_lk[l_new * k_dim + k_new] += tw;
+                    n_new_l[l_new] += tw;
+                    n_clause_l[c_idx * l_dim + l_new] += tw;
                 }
             }
         }
@@ -866,13 +895,13 @@ impl TFJSTModel {
         let mut used_nouns = HashSet::new();
 
         for k in 0..k_dim {
-            let neg = n_new_lk[0 * k_dim + k] as usize;
-            let neu = n_new_lk[1 * k_dim + k] as usize;
-            let pos = n_new_lk[2 * k_dim + k] as usize;
-            let tot_k = (neg + neu + pos) as f64;
+            let neg_w = n_new_lk[0 * k_dim + k];
+            let neu_w = n_new_lk[1 * k_dim + k];
+            let pos_w = n_new_lk[2 * k_dim + k];
+            let tot_k = neg_w + neu_w + pos_w;
 
             let expected_stars = if tot_k > 0.0 {
-                (1.0 * (neg as f64) + 3.0 * (neu as f64) + 5.0 * (pos as f64)) / tot_k
+                (1.0 * neg_w + 3.0 * neu_w + 5.0 * pos_w) / tot_k
             } else {
                 3.0
             };
@@ -888,9 +917,9 @@ impl TFJSTModel {
                 label: auto_label,
                 token_share: ((tot_k / total_tokens) * 1000.0).round() / 1000.0,
                 expected_stars: (expected_stars * 100.0).round() / 100.0,
-                negative_tokens: neg,
-                neutral_tokens: neu,
-                positive_tokens: pos,
+                negative_tokens: neg_w.round() as usize,
+                neutral_tokens: neu_w.round() as usize,
+                positive_tokens: pos_w.round() as usize,
                 top_positive_terms: top_pos,
                 top_negative_terms: top_neg,
             });
@@ -901,26 +930,34 @@ impl TFJSTModel {
             if z_assign[c_idx].is_empty() {
                 continue;
             }
-            let mut k_votes = vec![0usize; k_dim];
+            let mut k_votes = vec![0.0_f64; k_dim];
             let mut l_sum = 0.0;
-            for (&k, &l) in z_assign[c_idx].iter().zip(l_assign[c_idx].iter()) {
-                k_votes[k] += 1;
-                l_sum += match l {
-                    0 => 1.0,
-                    1 => 3.0,
-                    _ => 5.0,
-                };
+            let mut w_sum = 0.0;
+            for (i, (&k, &l)) in z_assign[c_idx]
+                .iter()
+                .zip(l_assign[c_idx].iter())
+                .enumerate()
+            {
+                let tw = token_weights[c_idx][i];
+                k_votes[k] += 1.0;
+                l_sum += tw
+                    * match l {
+                        0 => 1.0,
+                        1 => 3.0,
+                        _ => 5.0,
+                    };
+                w_sum += tw;
             }
             let dom_k = k_votes
                 .iter()
                 .enumerate()
-                .max_by_key(|&(_, cnt)| cnt)
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(k, _)| k)
                 .unwrap_or(0);
-            let stars = l_sum / (z_assign[c_idx].len() as f64);
-            let sent_label = if stars >= 3.35 {
+            let stars = l_sum / w_sum.max(1e-12);
+            let sent_label = if stars >= 3.15 {
                 "Positive"
-            } else if stars <= 2.75 {
+            } else if stars <= 2.85 {
                 "Negative"
             } else {
                 "Mixed / Neutral"

@@ -7,10 +7,17 @@ static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
 
 pub fn split_sentences_and_clauses(text: &str) -> Vec<String> {
     let re = CLAUSE_SPLIT_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:[\r\n]+|\.[ \t]+|\.$|[;!?]+|\b(?:but|however|though|although|yet|whereas|until)\b)")
-            .expect("valid clause regex")
+        Regex::new(
+            r"(?i)(?:[\r\n]+|\.[ \t]+|\.$|[;!?]+|\b(?:but|however|though|although|yet|whereas|until)\b)",
+        )
+        .expect("valid clause regex")
     });
-    re.split(text)
+
+    static TIGHT_DOT_RE: OnceLock<Regex> = OnceLock::new();
+    let tight_dot = TIGHT_DOT_RE.get_or_init(|| Regex::new(r"([a-z])\.([a-zA-Z])").unwrap());
+    let normalized = tight_dot.replace_all(text, "$1. $2");
+
+    re.split(&normalized)
         .map(|s| {
             s.trim()
                 .trim_start_matches(|c: char| c == '•' || c == '-' || c == '*' || c.is_whitespace())
