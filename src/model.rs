@@ -1,7 +1,7 @@
 use crate::preprocess::stem_word;
 use anyhow::Result;
 use rand::rngs::SmallRng;
-use rand::{RngExt, SeedableRng};
+use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use statrs::function::gamma::digamma;
 use std::collections::{HashMap, HashSet};
