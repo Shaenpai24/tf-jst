@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TF-JST | Cold-Start Aspect Sentiment Engine</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --pos: #3fb950;
+      --neu: #d29922;
+      --neg: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 18px;
+      line-height: 1.45;
+    }
+    .container { max-width: 960px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { font-size: 1.25rem; margin: 0; }
+    .badge {
+      font-size: 0.78rem;
+      color: var(--accent);
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--panel);
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .controls {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    select, button {
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 0.95rem;
+    }
+    button.primary {
+      background: #1f6feb;
+      border-color: #388bfd;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary:hover { background: #388bfd; }
+    textarea {
+      width: 100%;
+      min-height: 130px;
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 0.95rem;
+      resize: vertical;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 12px;
+    }
+    .aspect-card {
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .aspect-header {
+      display: flex;
+      justify-content: space-between;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .bar-bg {
+      height: 8px;
+      background: #21262d;
+      border-radius: 4px;
+      overflow: hidden;
+      margin-bottom: 8px;
+    }
+    .bar-fill { height: 100%; background: var(--accent); }
+    .terms { font-size: 0.82rem; color: var(--muted); }
+    .terms span.pos { color: var(--pos); }
+    .terms span.neg { color: var(--neg); }
+    .clause-row {
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+    }
+    .clause-row:last-child { border-bottom: none; }
+    .pill {
+      font-size: 0.78rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      border: 1px solid var(--border);
+    }
+    .pill.Positive { color: var(--pos); border-color: var(--pos); }
+    .pill.Negative { color: var(--neg); border-color: var(--neg); }
+    .pill.Mixed { color: var(--neu); border-color: var(--neu); }
+    .meta { font-size: 0.85rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>TF-JST Cold-Start Aspect &amp; Temporal Diagnostic Engine</h1>
+      <span class="badge" id="latencyBadge">Rust Collapsed Gibbs Ready</span>
+    </header>
+
+    <div class="card">
+      <div class="controls">
+        <select id="categorySelect"></select>
+        <button class="primary" onclick="runInference()">Run Fold-In Inference</button>
+      </div>
+      <textarea id="reviewInput" placeholder="Paste one or more Amazon reviews here (one review or sentence per line)...">Great crisp display and super fast boot times, however the battery drains way too fast and the fan gets loud.</textarea>
+    </div>
+
+    <div id="outputArea" style="display:none;">
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+          <strong>Discovered Aspect Latent Ratings (1.0 – 5.0 ★)</strong>
+          <span class="meta" id="overallSummary"></span>
+        </div>
+        <div class="grid" id="aspectsGrid"></div>
+      </div>
+
+      <div class="card">
+        <strong style="display:block; margin-bottom:8px;">Clause-Level Diagnostic Breakdown</strong>
+        <div id="clausesList"></div>
+      </div>
+
+      <div class="card">
+        <strong style="display:block; margin-bottom:8px;">dJST Historical Category Defect Trajectory</strong>
+        <div class="grid" id="temporalGrid"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    async function loadCategories() {
+      const res = await fetch('/api/categories');
+      const data = await res.json();
+      const sel = document.getElementById('categorySelect');
+      sel.innerHTML = data.categories.map(c => `<option value="${c}">${c}</option>`).join('');
+    }
+
+    async function runInference() {
+      const category = document.getElementById('categorySelect').value;
+      const reviews_text = document.getElementById('reviewInput').value;
+      const res = await fetch('/api/infer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ category, reviews_text, sweeps: 40 })
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        alert(payload.error || 'Inference failed');
+        return;
+      }
+
+      document.getElementById('latencyBadge').textContent = `Fold-in: ${payload.inference_ms} ms`;
+      const r = payload.result;
+      document.getElementById('outputArea').style.display = 'block';
+      document.getElementById('overallSummary').textContent =
+        `Category: ${r.category} | Overall Latent Score: ${r.overall_latent_stars} ★`;
+
+      document.getElementById('aspectsGrid').innerHTML = r.aspects.map(a => {
+        const pct = Math.min(100, Math.max(0, (a.expected_stars / 5.0) * 100));
+        return `
+          <div class="aspect-card">
+            <div class="aspect-header">
+              <span>${a.label}</span>
+              <span>${a.expected_stars.toFixed(2)} ★</span>
+            </div>
+            <div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>
+            <div class="terms">
+              <div>+ <span class="pos">${a.top_positive_terms.join(', ')}</span></div>
+              <div>- <span class="neg">${a.top_negative_terms.join(', ')}</span></div>
+              <div style="margin-top:4px;">Share: ${(a.token_share * 100).toFixed(1)}% (${a.positive_tokens}+ / ${a.negative_tokens}-)</div>
+            </div>
+          </div>`;
+      }).join('');
+
+      document.getElementById('clausesList').innerHTML = r.clause_diagnostics.map(c => {
+        const cls = c.sentiment_label.startsWith('Positive') ? 'Positive'
+                  : c.sentiment_label.startsWith('Negative') ? 'Negative' : 'Mixed';
+        return `
+          <div class="clause-row">
+            <div>
+              <div>"${c.raw_text}"</div>
+              <div class="meta">Mapped Aspect: <strong>${c.dominant_aspect}</strong> (${c.implied_stars.toFixed(2)} ★)</div>
+            </div>
+            <span class="pill ${cls}">${c.sentiment_label}</span>
+          </div>`;
+      }).join('');
+
+      document.getElementById('temporalGrid').innerHTML = r.temporal_trajectory.map(t => `
+        <div class="aspect-card">
+          <div class="aspect-header">
+            <span>Epoch ${t.epoch}</span>
+            <span>Pos ${(t.positive_ratio * 100).toFixed(0)}% / Neg ${(t.negative_ratio * 100).toFixed(0)}%</span>
+          </div>
+          <div class="terms">Top defect term: <span class="neg">${t.dominant_defect_term}</span></div>
+        </div>
+      `).join('');
+    }
+
+    loadCategories();
+  </script>
+</body>
+</html>
