@@ -1,3 +1,4 @@
+mod fetcher;
 mod model;
 mod preprocess;
 
@@ -34,6 +35,11 @@ struct InferRequest {
     category: String,
     reviews_text: String,
     sweeps: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct FetchAmazonRequest {
+    url_or_asin: String,
 }
 
 #[derive(Serialize)]
@@ -566,6 +572,7 @@ async fn run_server(models_dir: &str, port: u16) -> Result<()> {
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/api/categories", get(list_categories))
+        .route("/api/fetch-amazon", post(fetch_amazon_handler))
         .route("/api/infer", post(infer_reviews))
         .with_state(state);
 
@@ -587,6 +594,17 @@ async fn list_categories(State(state): State<AppState>) -> Json<CategoriesRespon
     let mut cats: Vec<String> = state.models.keys().cloned().collect();
     cats.sort();
     Json(CategoriesResponse { categories: cats })
+}
+
+async fn fetch_amazon_handler(Json(req): Json<FetchAmazonRequest>) -> impl IntoResponse {
+    match fetcher::fetch_amazon_reviews(&req.url_or_asin).await {
+        Ok(payload) => (StatusCode::OK, Json(serde_json::json!(payload))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn infer_reviews(

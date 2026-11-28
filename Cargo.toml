@@ -1,15 +1,17 @@
 [package]
-name = "tf-jst-engine"
+name = "tf-jst"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+anyhow = "1.0"
 axum = "0.8"
-tokio = { version = "1", features = ["full"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-bincode = { version = "2.0.1", features = ["serde"] }
-rand = "0.10"
+bincode = { version = "2.0", features = ["serde"] }
+rand = "0.9"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "cookies"] }
+scraper = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 statrs = "0.18"
-regex = "1"
-anyhow = "1"
+tokio = { version = "1.43", features = ["full"] }
