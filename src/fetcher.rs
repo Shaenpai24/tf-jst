@@ -70,65 +70,8 @@ fn infer_subcategory(title: &str, breadcrumbs: &str) -> &'static str {
     }
 }
 
-pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsResponse> {
-    let trimmed = raw_input.trim();
-    anyhow::ensure!(!trimmed.is_empty(), "Empty URL or ASIN provided.");
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        ),
-    );
-    headers.insert(
-        ACCEPT,
-        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
-    );
-    headers.insert(
-        ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7"),
-    );
-
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .cookie_store(true)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .context("Failed to build HTTP client")?;
-
-    // Resolve shortened links (e.g. amzn.in/d/..., amzn.to/...) first
-    let mut resolved_url = trimmed.to_string();
-    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        && (trimmed.contains("amzn.in") || trimmed.contains("amzn.to"))
-    {
-        if let Ok(resp) = client.get(trimmed).send().await {
-            resolved_url = resp.url().to_string();
-        }
-    }
-
-    let asin = asin_regex()
-        .captures(&resolved_url)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_uppercase())
-        .context("Could not extract a valid 10-character Amazon ASIN from the input.")?;
-
-    let marketplace = detect_marketplace(&resolved_url);
-    let product_url = format!("https://{}/dp/{}", marketplace, asin);
-
-    let resp = client
-        .get(&product_url)
-        .send()
-        .await
-        .with_context(|| format!("Network error fetching {}", product_url))?;
-    let html_text = resp.text().await.unwrap_or_default();
-    let lower_html = html_text.to_lowercase();
-
-    let is_captcha = lower_html.contains("validatecaptcha")
-        || lower_html.contains("api-services-support@amazon.com")
-        || lower_html.contains("enter the characters you see below");
-
-    let doc = Html::parse_document(&html_text);
+fn parse_product_page(html_text: &str, asin: &str) -> (String, String, Vec<String>) {
+    let doc = Html::parse_document(html_text);
 
     let title_sel = Selector::parse("#productTitle").unwrap();
     let crumb_sel = Selector::parse("#wayfinding-breadcrumbs_feature_div").unwrap();
@@ -136,8 +79,10 @@ pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsRespons
         "div[data-hook='review'] span[data-hook='review-body'] span, span[data-hook='review-body']",
     )
     .unwrap();
-    let rev_title_sel =
-        Selector::parse("div[data-hook='review'] a[data-hook='review-title'] span:last-child, span[data-hook='review-title']").unwrap();
+    let rev_title_sel = Selector::parse(
+        "div[data-hook='review'] a[data-hook='review-title'] span:last-child, span[data-hook='review-title']",
+    )
+    .unwrap();
 
     let product_title = doc
         .select(&title_sel)
@@ -183,7 +128,115 @@ pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsRespons
             break;
         }
     }
-    // Secondary fallback: try the dedicated /product-reviews/ endpoint if /dp/ lazy-loaded reviews
+
+    (product_title, suggested_category, extracted_reviews)
+}
+
+fn parse_reviews_page(rev_html: &str) -> Vec<String> {
+    let rev_doc = Html::parse_document(rev_html);
+    let rev_body_sel = Selector::parse(
+        "div[data-hook='review'] span[data-hook='review-body'] span, span[data-hook='review-body']",
+    )
+    .unwrap();
+    let rev_title_sel = Selector::parse(
+        "div[data-hook='review'] a[data-hook='review-title'] span:last-child, span[data-hook='review-title']",
+    )
+    .unwrap();
+
+    let mut extracted_reviews: Vec<String> = Vec::new();
+    let r_titles: Vec<String> = rev_doc
+        .select(&rev_title_sel)
+        .map(|el| el.text().collect::<String>().trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains("out of 5 stars"))
+        .collect();
+
+    for (idx, body_el) in rev_doc.select(&rev_body_sel).enumerate() {
+        let body = body_el
+            .text()
+            .collect::<String>()
+            .replace("Read more", "")
+            .trim()
+            .to_string();
+        if body.len() < 12 {
+            continue;
+        }
+        let combined = if let Some(t) = r_titles.get(idx) {
+            format!("{}. {}", t, body)
+        } else {
+            body
+        };
+        if !extracted_reviews.contains(&combined) {
+            extracted_reviews.push(combined);
+        }
+        if extracted_reviews.len() >= 15 {
+            break;
+        }
+    }
+
+    extracted_reviews
+}
+
+pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsResponse> {
+    let trimmed = raw_input.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "Empty URL or ASIN provided.");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        ),
+    );
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    );
+    headers.insert(
+        ACCEPT_LANGUAGE,
+        HeaderValue::from_static("en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7"),
+    );
+
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .cookie_store(true)
+        .timeout(Duration::from_secs(12))
+        .build()
+        .context("Failed to build HTTP client")?;
+
+    let mut resolved_url = trimmed.to_string();
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && (trimmed.contains("amzn.in") || trimmed.contains("amzn.to"))
+    {
+        if let Ok(resp) = client.get(trimmed).send().await {
+            resolved_url = resp.url().to_string();
+        }
+    }
+
+    let asin = asin_regex()
+        .captures(&resolved_url)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_uppercase())
+        .context("Could not extract a valid 10-character Amazon ASIN from the input.")?;
+
+    let marketplace = detect_marketplace(&resolved_url);
+    let product_url = format!("https://{}/dp/{}", marketplace, asin);
+
+    let resp = client
+        .get(&product_url)
+        .send()
+        .await
+        .with_context(|| format!("Network error fetching {}", product_url))?;
+    let html_text = resp.text().await.unwrap_or_default();
+    let lower_html = html_text.to_lowercase();
+
+    let is_captcha = lower_html.contains("validatecaptcha")
+        || lower_html.contains("api-services-support@amazon.com")
+        || lower_html.contains("enter the characters you see below");
+
+    // Synchronous call: Html and Selector drop immediately on return
+    let (product_title, suggested_category, mut extracted_reviews) =
+        parse_product_page(&html_text, &asin);
+
     if !is_captcha && extracted_reviews.is_empty() {
         let reviews_url = format!(
             "https://{}/product-reviews/{}/?sortBy=recent",
@@ -193,38 +246,12 @@ pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsRespons
             let final_url = rev_resp.url().to_string();
             if !final_url.contains("/ap/signin") {
                 if let Ok(rev_html) = rev_resp.text().await {
-                    let rev_doc = Html::parse_document(&rev_html);
-                    let r_titles: Vec<String> = rev_doc
-                        .select(&rev_title_sel)
-                        .map(|el| el.text().collect::<String>().trim().to_string())
-                        .filter(|s| !s.is_empty() && !s.contains("out of 5 stars"))
-                        .collect();
-                    for (idx, body_el) in rev_doc.select(&rev_body_sel).enumerate() {
-                        let body = body_el
-                            .text()
-                            .collect::<String>()
-                            .replace("Read more", "")
-                            .trim()
-                            .to_string();
-                        if body.len() < 12 {
-                            continue;
-                        }
-                        let combined = if let Some(t) = r_titles.get(idx) {
-                            format!("{}. {}", t, body)
-                        } else {
-                            body
-                        };
-                        if !extracted_reviews.contains(&combined) {
-                            extracted_reviews.push(combined);
-                        }
-                        if extracted_reviews.len() >= 15 {
-                            break;
-                        }
-                    }
+                    extracted_reviews = parse_reviews_page(&rev_html);
                 }
             }
         }
     }
+
     if is_captcha || extracted_reviews.is_empty() {
         let reason = if is_captcha {
             format!(
