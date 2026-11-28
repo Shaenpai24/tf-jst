@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, COOKIE, USER_AGENT};
 use scraper::{Html, Selector};
 use serde::Serialize;
+use std::fs;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -37,6 +38,22 @@ fn detect_marketplace(input: &str) -> &'static str {
         // Default to amazon.in for Indian URLs, amzn.in, or raw ASINs
         "www.amazon.in"
     }
+}
+
+fn load_amazon_cookie() -> Option<String> {
+    if let Ok(env_val) = std::env::var("AMAZON_COOKIE") {
+        let trimmed = env_val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Ok(file_val) = fs::read_to_string(".amazon_cookie") {
+        let trimmed = file_val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
 }
 
 fn infer_subcategory(title: &str, breadcrumbs: &str) -> &'static str {
@@ -195,6 +212,12 @@ pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsRespons
         ACCEPT_LANGUAGE,
         HeaderValue::from_static("en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7"),
     );
+
+    if let Some(cookie_str) = load_amazon_cookie() {
+        if let Ok(val) = HeaderValue::from_str(&cookie_str) {
+            headers.insert(COOKIE, val);
+        }
+    }
 
     let client = reqwest::Client::builder()
         .default_headers(headers)
