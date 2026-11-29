@@ -20,7 +20,81 @@ pub struct FetchReviewsResponse {
     pub blocked: bool,
     pub status_message: String,
 }
+fn find_browser_binary() -> Option<String> {
+    if let Ok(env_bin) = std::env::var("CHROME_BIN") {
+        if !env_bin.trim().is_empty() && std::path::Path::new(&env_bin).exists() {
+            return Some(env_bin);
+        }
+    }
 
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+    ];
+
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/brave-browser",
+        "/snap/bin/chromium",
+    ];
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let candidates: [&str; 0] = [];
+
+    for path in candidates {
+        if std::path::Path::new(path).exists() {
+            return Some(path.to_string());
+        }
+    }
+
+    // Fallback to PATH lookup on any OS
+    let names = if cfg!(target_os = "windows") {
+        &["chrome.exe", "msedge.exe", "brave.exe"][..]
+    } else {
+        &[
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "brave-browser",
+        ][..]
+    };
+
+    for name in names {
+        let probe = if cfg!(target_os = "windows") {
+            "where"
+        } else {
+            "which"
+        };
+        if let Ok(out) = std::process::Command::new(probe).arg(name).output() {
+            if out.status.success() {
+                if let Some(first_line) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                    let trimmed = first_line.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
 fn asin_regex() -> &'static Regex {
     ASIN_RE.get_or_init(|| {
         Regex::new(
@@ -35,7 +109,6 @@ fn detect_marketplace(input: &str) -> &'static str {
     if lower.contains("amazon.com") || lower.contains("amzn.com") {
         "www.amazon.com"
     } else {
-        // Default to amazon.in for Indian URLs, amzn.in, or raw ASINs
         "www.amazon.in"
     }
 }
@@ -193,6 +266,38 @@ fn parse_reviews_page(rev_html: &str) -> Vec<String> {
     extracted_reviews
 }
 
+async fn fetch_rendered_dom_via_browser(url: &str) -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let profile_dir = format!("{}/.cache/tf-jst-amazon-profile", home);
+
+    for bin in [
+        "chromium",
+        "google-chrome",
+        "google-chrome-stable",
+        "brave-browser",
+        "brave",
+    ] {
+        let fut = tokio::process::Command::new(bin)
+            .args([
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                &format!("--user-data-dir={}", profile_dir),
+                "--virtual-time-budget=7000",
+                "--dump-dom",
+                url,
+            ])
+            .output();
+
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(20), fut).await {
+            if out.status.success() && !out.stdout.is_empty() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+    None
+}
+
 pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsResponse> {
     let trimmed = raw_input.trim();
     anyhow::ensure!(!trimmed.is_empty(), "Empty URL or ASIN provided.");
@@ -243,6 +348,10 @@ pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsRespons
 
     let marketplace = detect_marketplace(&resolved_url);
     let product_url = format!("https://{}/dp/{}", marketplace, asin);
+    let reviews_url = format!(
+        "https://{}/product-reviews/{}/?sortBy=recent",
+        marketplace, asin
+    );
 
     let resp = client
         .get(&product_url)
@@ -252,24 +361,45 @@ pub async fn fetch_amazon_reviews(raw_input: &str) -> Result<FetchReviewsRespons
     let html_text = resp.text().await.unwrap_or_default();
     let lower_html = html_text.to_lowercase();
 
-    let is_captcha = lower_html.contains("validatecaptcha")
+    let mut is_captcha = lower_html.contains("validatecaptcha")
         || lower_html.contains("api-services-support@amazon.com")
         || lower_html.contains("enter the characters you see below");
 
-    // Synchronous call: Html and Selector drop immediately on return
-    let (product_title, suggested_category, mut extracted_reviews) =
+    // 1. Fast reqwest pass
+    let (mut product_title, mut suggested_category, mut extracted_reviews) =
         parse_product_page(&html_text, &asin);
 
     if !is_captcha && extracted_reviews.is_empty() {
-        let reviews_url = format!(
-            "https://{}/product-reviews/{}/?sortBy=recent",
-            marketplace, asin
-        );
         if let Ok(rev_resp) = client.get(&reviews_url).send().await {
             let final_url = rev_resp.url().to_string();
             if !final_url.contains("/ap/signin") {
                 if let Ok(rev_html) = rev_resp.text().await {
                     extracted_reviews = parse_reviews_page(&rev_html);
+                }
+            }
+        }
+    }
+
+    // 2. Persistent Chromium profile DOM fallback (bypasses TLS fingerprint & lazy JS)
+    if extracted_reviews.is_empty() {
+        for target_url in [&reviews_url, &product_url] {
+            if let Some(rendered_html) = fetch_rendered_dom_via_browser(target_url).await {
+                if target_url == &product_url && product_title.starts_with("Amazon Product (") {
+                    let (t, cat, revs) = parse_product_page(&rendered_html, &asin);
+                    product_title = t;
+                    suggested_category = cat;
+                    if !revs.is_empty() {
+                        extracted_reviews = revs;
+                        is_captcha = false;
+                        break;
+                    }
+                } else {
+                    let revs = parse_reviews_page(&rendered_html);
+                    if !revs.is_empty() {
+                        extracted_reviews = revs;
+                        is_captcha = false;
+                        break;
+                    }
                 }
             }
         }
