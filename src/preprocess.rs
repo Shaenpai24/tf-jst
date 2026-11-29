@@ -8,20 +8,22 @@ static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
 pub fn split_sentences_and_clauses(text: &str) -> Vec<String> {
     let re = CLAUSE_SPLIT_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:[\r\n]+|\.[ \t]+|\.$|[;!?]+|\b(?:but|however|though|although|yet|whereas|until)\b)",
+            r"(?i)(?:[\r\n]+|\.+[ \t]+|\.+|[;!?]+|\b(?:but|however|though|although|yet|whereas|until)\b)",
         )
         .expect("valid clause regex")
     });
 
     static TIGHT_DOT_RE: OnceLock<Regex> = OnceLock::new();
-    let tight_dot = TIGHT_DOT_RE.get_or_init(|| Regex::new(r"([a-z])\.([a-zA-Z])").unwrap());
+    let tight_dot = TIGHT_DOT_RE.get_or_init(|| Regex::new(r"([a-zA-Z])\.+([a-zA-Z])").unwrap());
     let normalized = tight_dot.replace_all(text, "$1. $2");
 
     re.split(&normalized)
         .map(|s| {
             s.trim()
-                .trim_start_matches(|c: char| c == '•' || c == '-' || c == '*' || c.is_whitespace())
-                .trim_end_matches(':')
+                .trim_start_matches(|c: char| {
+                    c == '•' || c == '-' || c == '*' || c == '.' || c.is_whitespace()
+                })
+                .trim_end_matches(|c: char| c == ':' || c == '.' || c.is_whitespace())
                 .trim()
                 .to_string()
         })
@@ -35,7 +37,76 @@ pub fn split_sentences_and_clauses(text: &str) -> Vec<String> {
 }
 
 fn token_regex() -> &'static Regex {
-    TOKEN_RE.get_or_init(|| Regex::new(r"[a-z0-9']+").expect("valid token regex"))
+    TOKEN_RE.get_or_init(|| Regex::new(r"[a-z0-9_']+").expect("valid token regex"))
+}
+
+/// Fuses high-signal multi-word sentiment idioms before stopword removal.
+fn fuse_sentiment_idioms(text: &str) -> String {
+    let mut s = text.to_string();
+    let idioms = [
+        ("out of this world", "out_of_this_world"),
+        ("worth every penny", "worth_every_penny"),
+        ("worth the money", "worth_every_penny"),
+        ("worth the price", "worth_every_penny"),
+        ("bang for the buck", "worth_every_penny"),
+        ("bang for your buck", "worth_every_penny"),
+        ("value for money", "worth_every_penny"),
+        ("game changer", "game_changer"),
+        ("must buy", "must_buy"),
+        ("must have", "must_buy"),
+        ("highly recommend", "highly_recommend"),
+        ("hands down", "hands_down"),
+        ("top notch", "top_notch"),
+        ("top-notch", "top_notch"),
+        ("five stars", "five_stars"),
+        ("5 stars", "five_stars"),
+        ("beyond expectations", "exceeded_expectations"),
+        ("exceeded expectations", "exceeded_expectations"),
+        ("exceeded my expectations", "exceeded_expectations"),
+        ("works like a charm", "works_like_a_charm"),
+        ("like a charm", "works_like_a_charm"),
+        ("no complaints", "no_complaints"),
+        ("zero complaints", "no_complaints"),
+        ("no issues", "no_issues"),
+        ("zero issues", "no_issues"),
+        ("best ever", "best_ever"),
+        ("second to none", "second_to_none"),
+        ("blows away", "blows_away"),
+        ("blew me away", "blows_away"),
+        ("waste of money", "waste_of_money"),
+        ("waste of time", "waste_of_time"),
+        ("piece of junk", "piece_of_junk"),
+        ("piece of trash", "piece_of_junk"),
+        ("piece of garbage", "piece_of_junk"),
+        ("piece of crap", "piece_of_junk"),
+        ("stopped working", "stopped_working"),
+        ("stops working", "stopped_working"),
+        ("quit working", "stopped_working"),
+        ("fell apart", "fell_apart"),
+        ("falls apart", "fell_apart"),
+        ("falling apart", "fell_apart"),
+        ("do not buy", "do_not_buy"),
+        ("not worth it", "not_worth_it"),
+        ("not worth the money", "not_worth_it"),
+        ("not worth the price", "not_worth_it"),
+        ("stay away", "stay_away"),
+        ("save your money", "save_your_money"),
+        ("dead on arrival", "dead_on_arrival"),
+        ("one star", "one_star"),
+        ("1 star", "one_star"),
+        ("let down", "let_down"),
+        ("letdown", "let_down"),
+        ("never again", "never_again"),
+        ("rip off", "ripoff"),
+        ("rip-off", "ripoff"),
+    ];
+
+    for (phrase, token) in idioms {
+        if s.contains(phrase) {
+            s = s.replace(phrase, token);
+        }
+    }
+    s
 }
 
 pub fn stopwords() -> HashSet<&'static str> {
@@ -203,9 +274,12 @@ pub fn stopwords() -> HashSet<&'static str> {
         "noticed",
         "seen",
         "it's",
-        "its",
         "little",
         "will",
+        "can",
+        "kid",
+        "kids",
+        "mode",
     ]
     .into_iter()
     .collect()
@@ -256,7 +330,7 @@ fn is_negator(tok: &str) -> bool {
 }
 
 pub fn stem_word(word: &str) -> String {
-    if word.len() <= 4 {
+    if word.contains('_') || word.len() <= 4 {
         return word.to_string();
     }
     if matches!(
@@ -300,29 +374,28 @@ pub fn stem_word(word: &str) -> String {
             return w;
         }
     }
-    if w.ends_with('s') && !w.ends_with("ss") && w.len() > 4 {
+    if w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") && w.len() > 4 {
         w.pop();
     }
     w
 }
 
-/// Expands negation contractions, applies a 2-token negation window, and returns normalized tokens.
 pub fn tokenize_clauses(text: &str) -> Vec<Vec<String>> {
-    let cleaned = expand_negation_contractions(
-        &text
-            .to_lowercase()
-            .replace("<br />", " ")
-            .replace("<br/>", " ")
-            .replace("<br>", " ")
-            .replace("&quot;", " ")
-            .replace("&amp;", " ")
-            .replace("&#39;", "'"),
-    );
+    let lower_clean = text
+        .to_lowercase()
+        .replace("<br />", " ")
+        .replace("<br/>", " ")
+        .replace("<br>", " ")
+        .replace("&quot;", " ")
+        .replace("&amp;", " ")
+        .replace("&#39;", "'");
+
+    let with_idioms = fuse_sentiment_idioms(&expand_negation_contractions(&lower_clean));
 
     let stops = stopwords();
     let mut clauses_out = Vec::new();
 
-    for raw_clause in split_sentences_and_clauses(&cleaned) {
+    for raw_clause in split_sentences_and_clauses(&with_idioms) {
         let raw_tokens: Vec<&str> = token_regex()
             .find_iter(&raw_clause)
             .map(|m| m.as_str())
